@@ -21,8 +21,9 @@
 ########################################################################
 # Project setup
 ########################################################################
-cmake_minimum_required(VERSION 3.6)
+cmake_minimum_required(VERSION 3.10)
 project(rtlsdr C)
+include(GNUInstallDirs)
 
 #select the release build type by default to get optimization flags
 if(NOT CMAKE_BUILD_TYPE)
@@ -117,7 +118,7 @@ option(INSTALL_UDEV_RULES "Install udev rules for RTL-SDR" OFF)
 if (INSTALL_UDEV_RULES)
     install (
         FILES rtl-sdr.rules
-        DESTINATION "/etc/udev/rules.d"
+        DESTINATION "${CMAKE_INSTALL_SYSCONFDIR}/udev/rules.d"
         COMPONENT "udev"
         )
 else (INSTALL_UDEV_RULES)

@@ -125,6 +125,8 @@ static int dongle_read_finished;
 static pthread_mutex_t dongle_thread_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t dongle_read_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t connection_desc_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t connection_send_done = PTHREAD_COND_INITIALIZER;
+static bool connection_sending;
 
 struct lp_real
 {
@@ -1148,6 +1150,21 @@ static int send_stream_data(int fd, const char *buf, size_t len)
 	return 0;
 }
 
+static void close_current_connection(void)
+{
+	pthread_mutex_lock(&connection_desc_mutex);
+	isStartStream = false;
+	if (ConnectionDesc >= 0)
+		shutdown(ConnectionDesc, SHUT_RDWR);
+	while (connection_sending)
+		pthread_cond_wait(&connection_send_done, &connection_desc_mutex);
+	if (ConnectionDesc >= 0)
+		close(ConnectionDesc);
+	ConnectionDesc = -1;
+	stop_dongle_read();
+	pthread_mutex_unlock(&connection_desc_mutex);
+}
+
 static void *
 output_thread_fn(void *arg)
 {
@@ -1174,23 +1191,28 @@ output_thread_fn(void *arg)
 		output_buffer_size -= len;
 		pthread_rwlock_unlock(&s->rw);
 
+		pthread_mutex_lock(&connection_desc_mutex);
 		if (isStartStream)
 		{
-			if (send_stream_data(ConnectionDesc, buf, len) < 0)
+			int fd = ConnectionDesc;
+			int result, send_error;
+			connection_sending = true;
+			pthread_mutex_unlock(&connection_desc_mutex);
+			result = send_stream_data(fd, buf, len);
+			send_error = errno;
+			pthread_mutex_lock(&connection_desc_mutex);
+			if (result < 0 && isStartStream)
 			{
-				fprintf(stderr, "Error sending stream: \"%s\". Close the connection!\n", strerror(errno));
-
-				// Close connection
-				pthread_mutex_lock(&connection_desc_mutex);
+				fprintf(stderr, "Error sending stream: \"%s\". Close the connection!\n", strerror(send_error));
+				isStartStream = false;
 				close(ConnectionDesc);
 				ConnectionDesc = -1;
-				pthread_mutex_unlock(&connection_desc_mutex);
-				isStartStream = false;
-
-				// Stop reading samples from dongle
 				stop_dongle_read();
 			}
+			connection_sending = false;
+			pthread_cond_signal(&connection_send_done);
 		}
+		pthread_mutex_unlock(&connection_desc_mutex);
 	}
 
 	return 0;
@@ -1516,42 +1538,24 @@ connection_thread_fn(void *arg)
 			break;
 		}
 
-		// Accept only one connection thus close old connection
-		isStartStream = false;
-		pthread_mutex_lock(&connection_desc_mutex);
-		if (ConnectionDesc >= 0)
-			close(ConnectionDesc);
-		ConnectionDesc = -1;
-		pthread_mutex_unlock(&connection_desc_mutex);
-
-		/* close old dongle thread */
-		stop_dongle_read();
-
 		if (ConnectionDescNew == -1)
 		{
-			fprintf(stderr, "Failed accepting connection\n");
+			fprintf(stderr, "Failed accepting connection: %s\n", strerror(errno));
 			continue;
 		}
-		else
+		close_current_connection();
+		pthread_mutex_lock(&connection_desc_mutex);
+		if (do_exit)
 		{
-			fprintf(stderr, "Connected\n");
-			pthread_mutex_lock(&connection_desc_mutex);
-			ConnectionDesc = ConnectionDescNew;
 			pthread_mutex_unlock(&connection_desc_mutex);
-
-			// Start reading samples from dongle
-			if (start_dongle_read())
-			{
-				pthread_mutex_lock(&connection_desc_mutex);
-				if (ConnectionDesc >= 0)
-					close(ConnectionDesc);
-				ConnectionDesc = -1;
-				pthread_mutex_unlock(&connection_desc_mutex);
-				continue;
-			}
+			close(ConnectionDescNew);
+			break;
 		}
+		ConnectionDesc = ConnectionDescNew;
+		pthread_mutex_unlock(&connection_desc_mutex);
+		fprintf(stderr, "Connected\n");
 
-		TCPReadCount = recv(ConnectionDesc, TCPRead, sizeof(TCPRead) - 1, 0);
+		TCPReadCount = recv(ConnectionDescNew, TCPRead, sizeof(TCPRead) - 1, 0);
 
 		if (TCPReadCount > 0)
 		{
@@ -1559,14 +1563,19 @@ connection_thread_fn(void *arg)
 		}
 		else
 		{
-			fprintf(stderr, "Error: %s (%i)\n", strerror(errno), errno);
+			if (TCPReadCount < 0 && !do_exit)
+				fprintf(stderr, "Error receiving request: %s\n", strerror(errno));
+			close_current_connection();
 			continue;
 		}
 
 		if (!strncmp(TCPRead, "HEAD", 4))
 		{
 			fprintf(stderr, "Send OK\n");
-			send(ConnectionDesc, HTTP_OK, sizeof(HTTP_OK), MSG_NOSIGNAL);
+			if (send_stream_data(ConnectionDescNew, HTTP_OK, sizeof(HTTP_OK)) < 0)
+				fprintf(stderr, "Error sending response: %s\n", strerror(errno));
+			close_current_connection();
+			continue;
 		}
 
 		if (!strncmp(TCPRead, "GET", 3))
@@ -1578,6 +1587,12 @@ connection_thread_fn(void *arg)
 			optimal_settings(controller.freqs[0], demod.rate_in);
 			/* at this point this program can hang from unknown reasons */
 			verbose_set_frequency(dongle.dev, dongle.freq);
+
+			if (start_dongle_read())
+			{
+				close_current_connection();
+				continue;
+			}
 
 			// Start streaming
 			if (isStereo)
@@ -1592,19 +1607,19 @@ connection_thread_fn(void *arg)
 				demod.lpr.mode = 1;
 			}
 			wav_header_init(wav_header, (uint32_t)demod.rate_out2, (uint16_t)demod.lpr.mode);
-			if (send_stream_data(ConnectionDesc, StreamStart, sizeof(StreamStart)) < 0 ||
-				send_stream_data(ConnectionDesc, (const char *)wav_header, sizeof(wav_header)) < 0)
+			if (send_stream_data(ConnectionDescNew, StreamStart, sizeof(StreamStart)) < 0 ||
+				send_stream_data(ConnectionDescNew, (const char *)wav_header, sizeof(wav_header)) < 0)
 			{
 				fprintf(stderr, "Error sending stream headers: %s\n", strerror(errno));
-				pthread_mutex_lock(&connection_desc_mutex);
-				close(ConnectionDesc);
-				ConnectionDesc = -1;
-				pthread_mutex_unlock(&connection_desc_mutex);
-				stop_dongle_read();
+				close_current_connection();
 				continue;
 			}
+			pthread_mutex_lock(&connection_desc_mutex);
 			isStartStream = true;
+			pthread_mutex_unlock(&connection_desc_mutex);
 		}
+		else
+			close_current_connection();
 
 		usleep(100000);
 	}

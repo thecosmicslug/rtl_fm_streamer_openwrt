@@ -17,6 +17,8 @@ This code was taken from https://github.com/AlbrechtL/rtl_fm_streamer and adapte
 
 For example, to listen in mono on 96.2 MHz, connect a player to
 `http://ROUTER_IP:2346/96200000/0`. Use `/1` for stereo.
+Only one client can stream at a time; a new connection replaces the previous
+one.
 The stereo decoder falls back to mono when no stereo pilot is detected.
 On slower routers, running `rtl_fm_streamer -s 192k` may improve stereo
 throughput while retaining 48 kHz audio; stereo may still stutter if the
@@ -110,14 +112,14 @@ Copy the resulting APK to `/tmp` on the router. For example, from the SDK
 directory, replace `ROUTER_IP` and the filename with your own:
 
 ```sh
-scp bin/packages/mips_24kc/base/rtl_fm_streamer-2.0.2-r8.apk root@ROUTER_IP:/tmp/
+scp bin/packages/mips_24kc/base/rtl_fm_streamer-2.0.2-r9.apk root@ROUTER_IP:/tmp/
 ```
 
 Then on the router:
 
 ```sh
 apk update
-apk add --allow-untrusted /tmp/rtl_fm_streamer-2.0.2-r8.apk
+apk add --allow-untrusted /tmp/rtl_fm_streamer-2.0.2-r9.apk
 ```
 
 Only use `--allow-untrusted` for a package you built or otherwise trust. It is
