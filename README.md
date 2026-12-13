@@ -5,18 +5,19 @@ This is my attempt at porting rtl_fm_streamer to the OpenWRT platform.
 
 I had plans to use an old OpenWRT router to stream FM radio via wireless, to kodi devices in my home.
 
-Default mono and stereo streaming use fixed-point demodulators to reduce CPU
-usage on routers without a hardware floating-point unit. WAV samples are encoded
-in little-endian format, and processing uses smaller batches to reduce
-buffering delay. Some advanced sampling options still use the original
-floating-point demodulator.
+- Streaming uses fixed-point demodulators to reduce CPU usage on routers without a hardware floating-point unit.
 
+- WAV samples are encoded in little-endian format, and processing uses smaller batches to reduce buffering delay. 
+
+- Some advanced sampling options still use the original floating-point demodulator.
+   
+   
 
 This code was taken from https://github.com/AlbrechtL/rtl_fm_streamer and adapted for OpenWRT.
-
-
+  
+  
 [Original README from rtl_fm_streamer](/README_ORIGINAL.md)
-
+  
 
 For example, to listen in mono on 96.2 MHz, connect a player to
 `http://ROUTER_IP:2346/96200000/0`. Use `/1` for stereo.
