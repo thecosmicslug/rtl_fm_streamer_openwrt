@@ -52,6 +52,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdbool.h>
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -80,7 +81,7 @@
 #include "jsonrpc-c/jsonrpc-c.h"
 #include "mono_demod.h"
 
-#define VERSION "0.0.6"
+#define VERSION "0.0.7"
 
 #define DEFAULT_SAMPLE_RATE		240000
 #define DEFAULT_BUF_LENGTH		(1 * 32768)
@@ -99,12 +100,6 @@
 #define DEEMPHASIS_NONE         0
 #define DEEMPHASIS_FM_EU        0.000050
 #define DEEMPHASIS_FM_USA       0.000075
-
-typedef enum
-{
-    false = 0,
-    true
-}bool;
 
 static volatile sig_atomic_t do_exit = 0;
 static int lcm_post[17] =
@@ -279,27 +274,29 @@ json_rpc_state json_rpc;
 void usage(void)
 {
 	fprintf(
-	stderr, "rtl_fm_streamer, a simple narrow band FM demodulator for RTL2832 based DVB-T receivers\n\n"
-			"Use:\trtl_fm_streamer -f freq [-options] [filename]\n"
-			"\t[-M modulation (default: wbfm)]\n"
-			"\t    fm, wbfm, raw, am, usb, lsb\n"
-			"\t    wbfm == -M fm -s 170k -o 4 -A fast -r 32k -l 0 -E deemp\n"
-			"\t    raw mode outputs 2x16 bit IQ pairs\n"
-			"\t[-s sample_rate (default: 24k)]\n"
+	stderr, "rtl_fm_streamer, a streaming FM demodulator for RTL2832 based DVB-T receivers\n\n"
+			"Use:\trtl_fm_streamer [-options]\n"
 			"\t[-d device_index (default: 0)]\n"
+			"\t[-f frequency_to_tune_to (Hz)]\n"
 			"\t[-g tuner_gain (default: automatic)]\n"
+			"\t[-h print this help]\n"
+			"\t[-j JSON-RPC server listen port (default: 2345)]\n"
 			"\t[-l squelch_level (default: 0/off)]\n"
+			"\t[-o oversample (experimental, default: 1)]\n"
 			"\t[-p ppm_error (default: 0)]\n"
-			"\t[-E enable_option (default: none)]\n"
+			"\t[-s sample_rate (default: 240k)]\n"
+			"\t[-u volume (1 to 50, default: 40)]\n"
+			"\t[-v print version]\n"
+			"\t[-E enable_option]\n"
 			"\t    use multiple -E to enable multiple options\n"
 			"\t    edge:   enable lower edge tuning\n"
-			"\t    dc:     enable dc blocking filter\n"
-			"\t    deemp:  enable de-emphasis filter\n"
+			"\t    deemp, deemp50: 50us de-emphasis (default, Europe)\n"
+			"\t    deemp75: 75us de-emphasis (North America)\n"
 			"\t    direct: enable direct sampling\n"
 			"\t    offset: enable offset tuning\n"
-			"\t[-P Listen IP port]\n"
-			"\tfilename ('-' means stdout)\n"
-			"\t    omitting the filename also uses stdout\n\n"
+			"\t[-P HTTP server listen port (default: 2346)]\n"
+			"\t[-X start with stereo settings]\n"
+			"\t[-Y start with mono settings]\n"
 			"Experimental options:\n"
 			"\t[-r resample_rate (default: 48000)]\n"
 			"\t[-t squelch_delay (default: 10)]\n"
@@ -307,7 +304,6 @@ void usage(void)
 			"\t[-F fir_size (default: off)]\n"
 			"\t    enables low-leakage downsample filter\n"
 			"\t    size can be 0 or 9.  0 has bad roll off\n"
-			"\t[-A std/fast/lut choose atan math (default: std)]\n"
 			"\n");
 	exit(1);
 }
@@ -1437,6 +1433,36 @@ void sanity_checks(void)
 
 }
 
+static void put_u16_le(unsigned char *p, uint16_t value)
+{
+	p[0] = (unsigned char)value;
+	p[1] = (unsigned char)(value >> 8);
+}
+
+static void put_u32_le(unsigned char *p, uint32_t value)
+{
+	put_u16_le(p, (uint16_t)value);
+	put_u16_le(p + 2, (uint16_t)(value >> 16));
+}
+
+static void wav_header_init(unsigned char header[44], uint32_t rate, uint16_t channels)
+{
+	/* Preserve the fork's long, nonzero placeholder for live-stream players. */
+	const uint32_t data_size = 0x7fff1940;
+	memcpy(header, "RIFF", 4);
+	put_u32_le(header + 4, data_size + 36);
+	memcpy(header + 8, "WAVEfmt ", 8);
+	put_u32_le(header + 16, 16);
+	put_u16_le(header + 20, 1);
+	put_u16_le(header + 22, channels);
+	put_u32_le(header + 24, rate);
+	put_u32_le(header + 28, rate * channels * 2);
+	put_u16_le(header + 32, channels * 2);
+	put_u16_le(header + 34, 16);
+	memcpy(header + 36, "data", 4);
+	put_u32_le(header + 40, data_size);
+}
+
 static void *
 connection_thread_fn(void *arg)
 {
@@ -1468,17 +1494,7 @@ connection_thread_fn(void *arg)
     0x0d,0x0a,0x0d,0x0a
     };
 
-    // 0x18 is sample rate, 0x1c is rate * channels * bytes per sample
-    char WAVHeaderMono[] = {
-    0x52,0x49, 0x46,0x46, 0x64,0x19, 0xff,0x7f, 0x57,0x41, 0x56,0x45, 0x66,0x6d, 0x74,0x20,
-    0x10,0x00, 0x00,0x00, 0x01,0x00, 0x01,0x00, 0x80,0xbb, 0x00,0x00, 0x00,0x77, 0x01,0x00,
-    0x02,0x00, 0x10,0x00, 0x64,0x61, 0x74,0x61, 0x40,0x19, 0xff,0x7f, 0x00,0x00, 0x00,0x00
-    };
-    char WAVHeaderStereo[] = {
-    0x52,0x49, 0x46,0x46, 0x64,0x19, 0xff,0x7f, 0x57,0x41, 0x56,0x45, 0x66,0x6d, 0x74,0x20,
-    0x10,0x00, 0x00,0x00, 0x01,0x00, 0x02,0x00, 0x80,0xbb, 0x00,0x00, 0x00,0xee, 0x02,0x00,
-    0x04,0x00, 0x10,0x00, 0x64,0x61, 0x74,0x61, 0x40,0x19, 0xff,0x7f, 0x00,0x00, 0x00,0x00
-    };
+	unsigned char wav_header[44];
 
 	char TCPRead[1024];
 	int TCPReadCount;
@@ -1564,28 +1580,29 @@ connection_thread_fn(void *arg)
 			verbose_set_frequency(dongle.dev, dongle.freq);
 
 			// Start streaming
-			send(ConnectionDesc, StreamStart, sizeof(StreamStart),
-			MSG_NOSIGNAL);
-
 			if (isStereo)
 			{
 				fprintf(stderr, "Stereo demodulation\n");
-
-				demod.deemph = DEEMPHASIS_FM_EU;
 				demod.lpr.mode = 2;
-
-				send(ConnectionDesc, WAVHeaderStereo, sizeof(WAVHeaderStereo), 0);
 			}
 			else // Mono
 			{
 				fprintf(stderr, "Mono demodulation\n");
 
-				demod.deemph = DEEMPHASIS_FM_EU;
 				demod.lpr.mode = 1;
-
-				send(ConnectionDesc, WAVHeaderMono, sizeof(WAVHeaderMono), 0);
 			}
-
+			wav_header_init(wav_header, (uint32_t)demod.rate_out2, (uint16_t)demod.lpr.mode);
+			if (send_stream_data(ConnectionDesc, StreamStart, sizeof(StreamStart)) < 0 ||
+				send_stream_data(ConnectionDesc, (const char *)wav_header, sizeof(wav_header)) < 0)
+			{
+				fprintf(stderr, "Error sending stream headers: %s\n", strerror(errno));
+				pthread_mutex_lock(&connection_desc_mutex);
+				close(ConnectionDesc);
+				ConnectionDesc = -1;
+				pthread_mutex_unlock(&connection_desc_mutex);
+				stop_dongle_read();
+				continue;
+			}
 			isStartStream = true;
 		}
 
@@ -1714,7 +1731,7 @@ int main(int argc, char **argv)
 	isStartStream = false;
 	isReading = false;
 
-	while((opt = getopt(argc, argv, "d:f:g:s:b:l:o:t:r:p:E:F:h:P:j:v:XY")) != -1)
+	while((opt = getopt(argc, argv, "d:f:g:s:b:l:o:t:r:p:u:E:F:hP:j:vXY")) != -1)
 	{
 		switch (opt)
 		{
@@ -1772,14 +1789,30 @@ int main(int argc, char **argv)
 			dongle.ppm_error = atoi(optarg);
 			custom_ppm = 1;
 			break;
+		case 'u':
+		{
+			char *end;
+			float volume = strtof(optarg, &end);
+			if (end == optarg || *end != '\0' || !isfinite(volume) || volume < 1.0f || volume > 50.0f)
+			{
+				fprintf(stderr, "Volume must be between 1 and 50.\n");
+				return 1;
+			}
+			demod.volume = volume / 100.0f;
+			break;
+		}
 		case 'E':
 			if (strcmp("edge", optarg) == 0)
 			{
 				controller.edge = 1;
 			}
-			if (strcmp("deemp", optarg) == 0)
+			if (strcmp("deemp", optarg) == 0 || strcmp("deemp50", optarg) == 0)
 			{
 				demod.deemph = DEEMPHASIS_FM_EU;
+			}
+			if (strcmp("deemp75", optarg) == 0)
+			{
+				demod.deemph = DEEMPHASIS_FM_USA;
 			}
 			if (strcmp("direct", optarg) == 0)
 			{
@@ -1802,7 +1835,6 @@ int main(int argc, char **argv)
 			demod.rate_out = 192000;
 			output.rate = 48000;
 			demod.rate_out2 = 48000;
-			demod.deemph = DEEMPHASIS_FM_EU;
 			demod.squelch_level = 0;
 			demod.lpr.mode = 2;
 			/* RPI can do only 90, 128 is optimal */
@@ -1815,7 +1847,6 @@ int main(int argc, char **argv)
 			demod.rate_out = 192000;
 			output.rate = 48000;
 			demod.rate_out2 = 48000;
-			demod.deemph = DEEMPHASIS_FM_EU;
 			demod.squelch_level = 0;
 			demod.lpr.mode = 1;
 			demod.lpr.size = 128;
@@ -1834,8 +1865,7 @@ int main(int argc, char **argv)
 			break;
 
 		case 'v':
-			printf(VERSION);
-			break;
+			return 0;
 
 		case 'h':
 		default:
