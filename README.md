@@ -117,14 +117,14 @@ Copy the resulting APK to `/tmp` on the router. For example, from the SDK
 directory, replace `ROUTER_IP` and the filename with your own:
 
 ```sh
-scp bin/packages/mips_24kc/base/rtl_fm_streamer-2.0.2-r15.apk root@ROUTER_IP:/tmp/
+scp bin/packages/mips_24kc/base/rtl_fm_streamer-2.0.2-r16.apk root@ROUTER_IP:/tmp/
 ```
 
 Then on the router:
 
 ```sh
 apk update
-apk add --allow-untrusted /tmp/rtl_fm_streamer-2.0.2-r15.apk
+apk add --allow-untrusted /tmp/rtl_fm_streamer-2.0.2-r16.apk
 ```
 
 Only use `--allow-untrusted` for a package you built or otherwise trust. It is
@@ -134,9 +134,9 @@ installation can be upgraded without uninstalling it first.
 ### Managing the service
 
 A fresh install creates `/etc/config/rtl_fm_streamer` with `enabled` set to
-`0`, `sample_rate` set to `192000`, and HTTP `port` set to `2346`. The init
-script is enabled automatically, but the service stays inactive until enabled
-in UCI:
+`0`, `sample_rate` set to `192000`, HTTP `port` set to `2346`, `deemphasis`
+set to `50`, and `volume` set to `40`. The init script is enabled
+automatically, but the service stays inactive until enabled in UCI:
 
 ```sh
 uci set rtl_fm_streamer.main.enabled='1'
@@ -170,6 +170,18 @@ uci commit rtl_fm_streamer
 
 Use the configured port in the player URL. This does not change the separate
 JSON-RPC port.
+
+Set `deemphasis` to `50` or `75` microseconds and `volume` to a number from
+`1` to `50` (fractional values are supported). These map to `-E deemp50` or
+`-E deemp75` and `-u`, respectively. Existing configurations without these
+options default to `50` and `40`:
+
+```sh
+uci set rtl_fm_streamer.main.deemphasis='75'
+uci set rtl_fm_streamer.main.volume='30'
+uci commit rtl_fm_streamer
+/etc/init.d/rtl_fm_streamer restart
+```
 
 Use `/etc/init.d/rtl_fm_streamer stop`, `start`, `restart`, or `status` to manage
 the service. To disable it, set `rtl_fm_streamer.main.enabled` to `0`, commit
