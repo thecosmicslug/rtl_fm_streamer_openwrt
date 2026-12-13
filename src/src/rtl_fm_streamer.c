@@ -78,6 +78,7 @@
 #include "rtl-sdr.h"
 #include "convenience/convenience.h"
 #include "jsonrpc-c/jsonrpc-c.h"
+#include "mono_demod.h"
 
 #define VERSION "0.0.6"
 
@@ -105,7 +106,7 @@ typedef enum
     true
 }bool;
 
-static volatile int do_exit = 0;
+static volatile sig_atomic_t do_exit = 0;
 static int lcm_post[17] =
 { 1, 1, 1, 3, 1, 5, 3, 7, 1, 9, 5, 11, 3, 13, 7, 15, 1 };
 static int ACTUAL_BUF_LENGTH;
@@ -122,9 +123,13 @@ uint32_t output_buffer_rpos = 0,
          output_buffer_size = 0,
          output_buffer_size_max = 32 * MAXIMUM_BUF_LENGTH;
 
-static int ConnectionDesc;
+static int ConnectionDesc = -1;
 bool isStartStream;
 bool isReading;
+static int dongle_read_finished;
+static pthread_mutex_t dongle_thread_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t dongle_read_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t connection_desc_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 struct lp_real
 {
@@ -202,6 +207,8 @@ struct demod_state
 	int now_lpr;
 	int prev_lpr_index;
 	struct lp_real lpr;
+	struct mono_demod mono;
+	struct stereo_demod stereo;
 	pthread_rwlock_t rw;
 	pthread_cond_t ready;
 	pthread_mutex_t ready_m;
@@ -311,9 +318,7 @@ sighandler(int signum)
 {
 	if (CTRL_C_EVENT == signum)
 	{
-		fprintf(stderr, "Signal caught, exiting!\n");
 		do_exit = 1;
-		rtlsdr_cancel_async(dongle.dev);
 		return TRUE;
 	}
 	return FALSE;
@@ -321,9 +326,7 @@ sighandler(int signum)
 #else
 static void sighandler(int signum)
 {
-	fprintf(stderr, "Signal caught, exiting!\n");
 	do_exit = 1;
-	rtlsdr_cancel_async(dongle.dev);
 }
 #endif
 
@@ -940,44 +943,63 @@ void full_demod(struct demod_state *d)
 static void rtlsdr_callback(unsigned char *buf, uint32_t len, void *ctx)
 {
 	int i;
+	uint32_t first, dropped = 0;
 	struct dongle_state *s = ctx;
-	struct demod_state *d = s->demod_target;
+	struct demod_state *d;
 
 	if (do_exit) return;
 	if (!ctx) return;
+	d = s->demod_target;
 
 	/* mute */
 	if (s->mute)
 	{
-		for (i = 0; i < s->mute; i++)
+		for (i = 0; i < s->mute && (uint32_t)i < len; i++)
 			buf[i] = 127;
 		s->mute = 0;
 	}
 
 	pthread_rwlock_wrlock(&d->rw);
-	if (input_buffer_wpos + len <= input_buffer_size_max)
+	if (len > input_buffer_size_max)
 	{
-		memcpy(input_buffer + input_buffer_wpos, buf, len);
-		input_buffer_wpos += len;
-		input_buffer_size += len;
-		/* begin new read with zero */
-		if (input_buffer_wpos == input_buffer_size_max) input_buffer_wpos = 0;
+		dropped = len - input_buffer_size_max;
+		buf += dropped;
+		len = input_buffer_size_max;
 	}
-	else
+	if (input_buffer_size + len > input_buffer_size_max)
 	{
-		/* buffer_size_max must be multiple of len */
-		memcpy(input_buffer, buf, len);
-		input_buffer_wpos = len;
-		input_buffer_size += len;
+		uint32_t overflow = input_buffer_size + len - input_buffer_size_max;
+		input_buffer_rpos = (input_buffer_rpos + overflow) % input_buffer_size_max;
+		input_buffer_size -= overflow;
+		dropped += overflow;
 	}
-	/* already droped some data, so print info */
-	if (input_buffer_size > input_buffer_size_max)
-	{
-		fprintf(stderr, "dropping input buffer: %u B\n", input_buffer_size - input_buffer_size_max);
-		input_buffer_size = input_buffer_size_max;
-	}
+	first = input_buffer_size_max - input_buffer_wpos;
+	if (first > len) first = len;
+	memcpy(input_buffer + input_buffer_wpos, buf, first);
+	memcpy(input_buffer, buf + first, len - first);
+	input_buffer_wpos = (input_buffer_wpos + len) % input_buffer_size_max;
+	input_buffer_size += len;
+	if (dropped)
+		fprintf(stderr, "dropping input buffer: %u B\n", dropped);
 	pthread_rwlock_unlock(&d->rw);
 	//safe_cond_signal(&d->ready, &d->ready_m);
+}
+
+static void queue_output(const void *data, uint32_t len)
+{
+	uint32_t first = output_buffer_size_max - output_buffer_wpos;
+	if (first > len) first = len;
+	memcpy(output_buffer + output_buffer_wpos, data, first);
+	memcpy(output_buffer, (const char *)data + first, len - first);
+	output_buffer_wpos = (output_buffer_wpos + len) % output_buffer_size_max;
+	output_buffer_size += len;
+	if (output_buffer_size > output_buffer_size_max)
+	{
+		uint32_t dropped = output_buffer_size - output_buffer_size_max;
+		fprintf(stderr, "dropping output buffer: %u B\n", dropped);
+		output_buffer_rpos = (output_buffer_rpos + dropped) % output_buffer_size_max;
+		output_buffer_size = output_buffer_size_max;
+	}
 }
 
 static void *
@@ -985,38 +1007,56 @@ demod_thread_fn(void *arg)
 {
 	struct demod_state *d = arg;
 	struct output_state *o = d->output_target;
-	uint32_t len;
+	uint32_t len, first;
+	int fixed_mode;
 
 	while (!do_exit)
 	{
-		len = MAXIMUM_BUF_LENGTH;
-		while (input_buffer_size < len)
+		fixed_mode = d->lpr.mode;
+		if ((fixed_mode != 1 && fixed_mode != 2) || d->post_downsample != 1 ||
+			d->downsample_passes || d->rate_out2 <= 0 ||
+			d->rate_out2 > d->rate_out || (fixed_mode == 2 && d->rate_out < 120000))
+			fixed_mode = 0;
+		len = fixed_mode ? MAXIMUM_BUF_LENGTH / 8 : MAXIMUM_BUF_LENGTH;
+		pthread_rwlock_wrlock(&d->rw);
+		if (input_buffer_size < len)
 		{
+			pthread_rwlock_unlock(&d->rw);
 			if ((d->exit_flag) || (do_exit)) return 0;
 			usleep(5000);
-			//safe_cond_wait(&d->ready, &d->ready_m);
+			continue;
 		}
-
-		pthread_rwlock_wrlock(&d->rw);
-		memcpy(d->buf, input_buffer + input_buffer_rpos, len);
-		input_buffer_rpos += len;
+		first = input_buffer_size_max - input_buffer_rpos;
+		if (first > len) first = len;
+		memcpy(d->buf, input_buffer + input_buffer_rpos, first);
+		memcpy(d->buf + first, input_buffer, len - first);
+		input_buffer_rpos = (input_buffer_rpos + len) % input_buffer_size_max;
 		input_buffer_size -= len;
-		if (input_buffer_rpos == input_buffer_size_max) input_buffer_rpos = 0;
 		d->buf_len = len;
 		pthread_rwlock_unlock(&d->rw);
 
-		/* rotate and convert input - very fast */
-		if (!d->offset_tuning)
+		if (fixed_mode)
 		{
-			rotate_90_u8_f32(d);
+			float rms;
+			if (fixed_mode == 1)
+				d->result_len = (int)mono_demod_process(&d->mono, d->buf, d->buf_len,
+					d->offset_tuning, d->result, &rms);
+			else
+				d->result_len = (int)stereo_demod_process(&d->stereo, d->buf, d->buf_len,
+					d->offset_tuning, d->result, &rms);
+			json_rpc.RMSShadowBuf[0] = rms;
+			json_rpc.RMSShadowBuf_len = 2;
 		}
 		else
 		{
-			u8_f32(d);
+			if (!d->offset_tuning)
+				rotate_90_u8_f32(d);
+			else
+				u8_f32(d);
+			full_demod(d);
 		}
 
-		/* wait for input data, demodulate - very slow */
-		full_demod(d);
+		pcm_s16_to_le(d->result, d->result_len);
 
 		if (d->exit_flag) do_exit = 1;
 
@@ -1031,75 +1071,9 @@ demod_thread_fn(void *arg)
 		/* output */
 		pthread_rwlock_wrlock(&o->rw);
 		len = d->result_len << 1;
-		if (output_buffer_wpos + len <= output_buffer_size_max)
-		{
-			memcpy(output_buffer + output_buffer_wpos, d->result, len);
-			output_buffer_wpos += len;
-			output_buffer_size += len;
-			/* begin new read with zero */
-			if (output_buffer_wpos >= output_buffer_size_max) output_buffer_wpos = 0;
-		}
-		else
-		{
-			/* buffer_size_max must be multiple of len */
-			memcpy(output_buffer, d->result, len);
-			output_buffer_wpos = len;
-			output_buffer_size += len;
-		}
-		/* already dropped some data, so print info */
-		if (output_buffer_size > output_buffer_size_max)
-		{
-			fprintf(stderr, "dropping output buffer: %u B\n", output_buffer_size - output_buffer_size_max);
-			output_buffer_size = output_buffer_size_max;
-		}
+		queue_output(d->result, len);
 		pthread_rwlock_unlock(&o->rw);
 		//safe_cond_signal(&o->ready, &o->ready_m);
-	}
-
-	return 0;
-}
-
-static void *
-output_thread_fn(void *arg)
-{
-	int SentNum = 0;
-	struct output_state *s = arg;
-	char buf[16384];
-	uint32_t len = 16384;
-
-	while (!do_exit)
-	{
-		while (output_buffer_size < len)
-		{
-			//safe_cond_wait(&s->ready, &s->ready_m);
-			if (do_exit) return 0;
-			usleep(5000);
-		}
-
-		pthread_rwlock_rdlock(&s->rw);
-		memcpy(buf, output_buffer + output_buffer_rpos, len);
-		output_buffer_rpos += len;
-		output_buffer_size -= len;
-		if (output_buffer_rpos >= output_buffer_size_max) output_buffer_rpos = 0;
-		pthread_rwlock_unlock(&s->rw);
-
-		if (isStartStream)
-		{
-			SentNum = send(ConnectionDesc, buf, len, MSG_NOSIGNAL);
-			if (SentNum < 0)
-			{
-				fprintf(stderr, "Error sending stream: \"%s\". Close the connection!\n", strerror(errno));
-
-				// Close connection
-				close(ConnectionDesc);
-				isStartStream = false;
-
-				// Stop reading samples from dongle
-				rtlsdr_cancel_async(dongle.dev);
-				pthread_join(dongle.thread, NULL);
-				isReading = false;
-			}
-		}
 	}
 
 	return 0;
@@ -1110,6 +1084,119 @@ dongle_thread_fn(void *arg)
 {
 	struct dongle_state *s = arg;
 	rtlsdr_read_async(s->dev, rtlsdr_callback, s, 0, 0);
+	pthread_mutex_lock(&dongle_read_mutex);
+	dongle_read_finished = 1;
+	pthread_mutex_unlock(&dongle_read_mutex);
+	return 0;
+}
+
+static int start_dongle_read(void)
+{
+	int error = 0;
+	pthread_mutex_lock(&dongle_thread_mutex);
+	if (!do_exit && !isReading)
+	{
+		pthread_mutex_lock(&dongle_read_mutex);
+		dongle_read_finished = 0;
+		pthread_mutex_unlock(&dongle_read_mutex);
+		error = pthread_create(&dongle.thread, NULL, dongle_thread_fn, &dongle);
+		if (!error)
+			isReading = true;
+		else
+			fprintf(stderr, "Failed to start dongle reader: %s\n", strerror(error));
+	}
+	else
+		error = 1;
+	pthread_mutex_unlock(&dongle_thread_mutex);
+	return error;
+}
+
+static void stop_dongle_read(void)
+{
+	int finished;
+	pthread_mutex_lock(&dongle_thread_mutex);
+	if (isReading)
+	{
+		do
+		{
+			rtlsdr_cancel_async(dongle.dev);
+			pthread_mutex_lock(&dongle_read_mutex);
+			finished = dongle_read_finished;
+			pthread_mutex_unlock(&dongle_read_mutex);
+			if (!finished)
+				usleep(1000);
+		} while (!finished);
+		int error = pthread_join(dongle.thread, NULL);
+		if (error)
+			fprintf(stderr, "Failed to join dongle reader: %s\n", strerror(error));
+		isReading = false;
+	}
+	pthread_mutex_unlock(&dongle_thread_mutex);
+}
+
+static int send_stream_data(int fd, const char *buf, size_t len)
+{
+	size_t sent = 0;
+	while (sent < len)
+	{
+		ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
+		if (n < 0 && errno == EINTR && !do_exit)
+			continue;
+		if (n <= 0)
+		{
+			if (n == 0) errno = EPIPE;
+			return -1;
+		}
+		sent += (size_t)n;
+	}
+	return 0;
+}
+
+static void *
+output_thread_fn(void *arg)
+{
+	struct output_state *s = arg;
+	char buf[16384];
+	uint32_t len = 16384, first;
+
+	while (!do_exit)
+	{
+		pthread_rwlock_wrlock(&s->rw);
+		if (output_buffer_size < len)
+		{
+			pthread_rwlock_unlock(&s->rw);
+			if (do_exit) return 0;
+			usleep(5000);
+			continue;
+		}
+
+		first = output_buffer_size_max - output_buffer_rpos;
+		if (first > len) first = len;
+		memcpy(buf, output_buffer + output_buffer_rpos, first);
+		memcpy(buf + first, output_buffer, len - first);
+		output_buffer_rpos = (output_buffer_rpos + len) % output_buffer_size_max;
+		output_buffer_size -= len;
+		pthread_rwlock_unlock(&s->rw);
+
+		if (isStartStream)
+		{
+			if (send_stream_data(ConnectionDesc, buf, len) < 0)
+			{
+				fprintf(stderr, "Error sending stream: \"%s\". Close the connection!\n", strerror(errno));
+
+				// Close connection
+				pthread_mutex_lock(&connection_desc_mutex);
+				close(ConnectionDesc);
+				ConnectionDesc = -1;
+				pthread_mutex_unlock(&connection_desc_mutex);
+				isStartStream = false;
+
+				// Stop reading samples from dongle
+				stop_dongle_read();
+			}
+		}
+	}
+
 	return 0;
 }
 
@@ -1384,12 +1471,12 @@ connection_thread_fn(void *arg)
     // 0x18 is sample rate, 0x1c is rate * channels * bytes per sample
     char WAVHeaderMono[] = {
     0x52,0x49, 0x46,0x46, 0x64,0x19, 0xff,0x7f, 0x57,0x41, 0x56,0x45, 0x66,0x6d, 0x74,0x20,
-    0x10,0x00, 0x00,0x00, 0x01,0x00, 0x01,0x00, 0x80,0xbb, 0x00,0x00, 0x80,0xbb, 0x00,0x00,
+    0x10,0x00, 0x00,0x00, 0x01,0x00, 0x01,0x00, 0x80,0xbb, 0x00,0x00, 0x00,0x77, 0x01,0x00,
     0x02,0x00, 0x10,0x00, 0x64,0x61, 0x74,0x61, 0x40,0x19, 0xff,0x7f, 0x00,0x00, 0x00,0x00
     };
     char WAVHeaderStereo[] = {
     0x52,0x49, 0x46,0x46, 0x64,0x19, 0xff,0x7f, 0x57,0x41, 0x56,0x45, 0x66,0x6d, 0x74,0x20,
-    0x10,0x00, 0x00,0x00, 0x01,0x00, 0x02,0x00, 0x80,0xbb, 0x00,0x00, 0x80,0xbb, 0x00,0x00,
+    0x10,0x00, 0x00,0x00, 0x01,0x00, 0x02,0x00, 0x80,0xbb, 0x00,0x00, 0x00,0xee, 0x02,0x00,
     0x04,0x00, 0x10,0x00, 0x64,0x61, 0x74,0x61, 0x40,0x19, 0xff,0x7f, 0x00,0x00, 0x00,0x00
     };
 
@@ -1406,17 +1493,23 @@ connection_thread_fn(void *arg)
 		ConnectionDescNew = accept(pconnection->SocketDesc, (struct sockaddr *) &pconnection->client_addr,
 				&pconnection->size);
 
+		if (do_exit)
+		{
+			if (ConnectionDescNew >= 0)
+				close(ConnectionDescNew);
+			break;
+		}
+
 		// Accept only one connection thus close old connection
 		isStartStream = false;
-		close(ConnectionDesc);
+		pthread_mutex_lock(&connection_desc_mutex);
+		if (ConnectionDesc >= 0)
+			close(ConnectionDesc);
+		ConnectionDesc = -1;
+		pthread_mutex_unlock(&connection_desc_mutex);
 
 		/* close old dongle thread */
-		if (isReading)
-		{
-			rtlsdr_cancel_async(dongle.dev);
-			pthread_join(dongle.thread, NULL);
-			isReading = false;
-		}
+		stop_dongle_read();
 
 		if (ConnectionDescNew == -1)
 		{
@@ -1426,21 +1519,33 @@ connection_thread_fn(void *arg)
 		else
 		{
 			fprintf(stderr, "Connected\n");
+			pthread_mutex_lock(&connection_desc_mutex);
 			ConnectionDesc = ConnectionDescNew;
+			pthread_mutex_unlock(&connection_desc_mutex);
 
 			// Start reading samples from dongle
-			pthread_create(&dongle.thread, NULL, dongle_thread_fn, (void *) (&dongle));
-			isReading = true;
+			if (start_dongle_read())
+			{
+				pthread_mutex_lock(&connection_desc_mutex);
+				if (ConnectionDesc >= 0)
+					close(ConnectionDesc);
+				ConnectionDesc = -1;
+				pthread_mutex_unlock(&connection_desc_mutex);
+				continue;
+			}
 		}
 
-		TCPReadCount = recv(ConnectionDesc, TCPRead, 1024, 0);
+		TCPReadCount = recv(ConnectionDesc, TCPRead, sizeof(TCPRead) - 1, 0);
 
 		if (TCPReadCount > 0)
 		{
 			TCPRead[TCPReadCount] = '\0';
 		}
 		else
+		{
 			fprintf(stderr, "Error: %s (%i)\n", strerror(errno), errno);
+			continue;
+		}
 
 		if (!strncmp(TCPRead, "HEAD", 4))
 		{
@@ -1487,7 +1592,7 @@ connection_thread_fn(void *arg)
 		usleep(100000);
 	}
 
-	exit(0);
+	return NULL;
 }
 
 void TCPSetup(connection_state *pconnection)
@@ -1837,6 +1942,11 @@ int main(int argc, char **argv)
 	init_u8_f32_table();
 	init_lp_f32();
 	init_lp_real_f32(&demod);
+	mono_demod_init(&demod.mono, lp_filter_f32, demod.lpr.fm, demod.lpr.size,
+		demod.rate_out, demod.rate_out2, demod.deemph_lambda, demod.volume);
+	if (demod.rate_out >= 120000)
+		stereo_demod_init(&demod.stereo, lp_filter_f32, demod.lpr.fm, demod.lpr.size,
+			demod.rate_out, demod.rate_out2, demod.deemph_lambda, demod.volume);
 
 	/* Reset endpoint before we start reading from it (mandatory) */
 	verbose_reset_buffer(dongle.dev);
@@ -1862,18 +1972,23 @@ int main(int argc, char **argv)
 		fprintf(stderr, "\nLibrary error %d, exiting...\n", r);
 	}
 
-	rtlsdr_cancel_async(dongle.dev);
-	pthread_join(dongle.thread, NULL);
+	shutdown(connection.SocketDesc, SHUT_RDWR);
+	pthread_mutex_lock(&connection_desc_mutex);
+	if (ConnectionDesc >= 0)
+		shutdown(ConnectionDesc, SHUT_RDWR);
+	pthread_mutex_unlock(&connection_desc_mutex);
+	pthread_join(connection.ConnectionThread, NULL);
+	pthread_join(output.thread, NULL);
+	stop_dongle_read();
 	safe_cond_signal(&demod.ready, &demod.ready_m);
 	pthread_join(demod.thread, NULL);
-	safe_cond_signal(&output.ready, &output.ready_m);
-	pthread_join(output.thread, NULL);
 	safe_cond_signal(&controller.hop, &controller.hop_m);
 	pthread_join(controller.thread, NULL);
 
 
 	// Close TCP connection
-	close(ConnectionDesc);
+	if (ConnectionDesc >= 0)
+		close(ConnectionDesc);
 	close(connection.SocketDesc);
 
 	//dongle_cleanup(&dongle);

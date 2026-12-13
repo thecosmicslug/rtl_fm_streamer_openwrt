@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rtl_fm_streamer
 PKG_VERSION:=2.0.2
-PKG_RELEASE:=1
+PKG_RELEASE:=6
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 PKG_MAINTAINER:=TheCosmicSlug <thecosmicslug@gmail.com>
 PKG_LICENSE:=GPL-2.0-or-later

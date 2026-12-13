@@ -105,7 +105,13 @@ endif()
 ########################################################################
 # Build utility
 ########################################################################
-add_executable(rtl_fm_streamer rtl_fm_streamer.c)
+add_executable(rtl_fm_streamer rtl_fm_streamer.c mono_demod.c)
+
+if(CMAKE_COMPILER_IS_GNUCC AND CMAKE_SYSTEM_PROCESSOR MATCHES "^mips"
+   AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    # The hot DSP loops are much slower with OpenWrt's size-optimized MIPS16 code.
+    set_source_files_properties(mono_demod.c PROPERTIES COMPILE_FLAGS "-O2 -mno-mips16")
+endif()
 
 set(INSTALL_TARGETS rtlsdr_shared rtlsdr_static rtl_fm_streamer)
 

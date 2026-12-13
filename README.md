@@ -5,77 +5,118 @@ This is my attempt at porting rtl_fm_streamer to the OpenWRT platform.
 
 I had plans to use an old OpenWRT router to stream FM radio via wireless, to kodi devices in my home.
 
-So far its just producing static, seems like a cpu bottleneck on my BT-HomeHub5 router but I have included instructions how to compile, incase others want to try!
+Default mono and stereo streaming use fixed-point demodulators to reduce CPU
+usage on routers without a hardware floating-point unit. WAV samples are encoded
+in little-endian format, and processing uses smaller batches to reduce
+buffering delay. Some advanced sampling options still use the original
+floating-point demodulator.
 
 This code was taken from https://github.com/AlbrechtL/rtl_fm_streamer and adapted for OpenWRT.
 
 [Original README from rtl_fm_streamer](/README_ORIGINAL.md)
 
-
-### Setting up the OpenWRT Buildsystem
----------------------------
-First we need to setup the OpenWRT build system, these are the basic steps to build your own OpenWrt images/packages.
-
-Install the build prerequisites: (Ubuntu 24.04)
-
-    sudo apt update
-    sudo apt install build-essential clang flex bison g++ gawk \
-    gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
-    python3-setuptools rsync swig unzip zlib1g-dev file wget
-
-Download the sources:
-
-    git clone https://git.openwrt.org/openwrt/openwrt.git
-    cd openwrt
-
-View the available releases:
-
-    git branch -a
-
-Then pick a version to checkout:
-
-    git checkout openwrt-24.10
+For example, to listen in mono on 96.2 MHz, connect a player to
+`http://ROUTER_IP:2346/96200000/0`. Use `/1` for stereo.
+The stereo decoder falls back to mono when no stereo pilot is detected.
+On slower routers, running `rtl_fm_streamer -s 192k` may improve stereo
+throughput while retaining 48 kHz audio; stereo may still stutter if the
+router cannot keep up.
 
 
-### Adding rtl_fm_streamer to OpenWRT
--------------------------------------
+## Building for OpenWrt
 
-Retrieve the software feeds:
+The following example builds a package for a BT Home Hub 5A running OpenWrt
+25.12.6 (`lantiq/xrx200`, `mips_24kc`). For a different device or release,
+choose the SDK matching its installed OpenWrt version and target from the
+[OpenWrt downloads](https://downloads.openwrt.org/releases/). Run
+`ubus call system board` on the router to check its release and target.
 
-    ./scripts/feeds update -a && ./scripts/feeds install -a
+These commands are for an Ubuntu 24.04 x86-64 build machine. Install the
+prerequisites and build as a regular user, not root:
 
-Add this repo to `feeds/packages/utils/`
+```sh
+sudo apt update
+sudo apt install build-essential clang flex bison g++ gawk \
+    gcc-multilib g++-multilib gettext git libncurses-dev libssl-dev \
+    python3 python3-setuptools rsync subversion swig unzip zlib1g-dev \
+    file wget zstd
+```
 
-    cd feeds/packages/utils/
-    git clone git@github.com:thecosmicslug/rtl_fm_streamer_openwrt.git
+### Build a package with the SDK
 
-Return to the main openwrt directory:
+Download and verify the SDK, then extract it:
 
-    cd ../../../
+```sh
+wget https://downloads.openwrt.org/releases/25.12.6/targets/lantiq/xrx200/openwrt-sdk-25.12.6-lantiq-xrx200_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+wget https://downloads.openwrt.org/releases/25.12.6/targets/lantiq/xrx200/sha256sums
+grep -F ' *openwrt-sdk-25.12.6-lantiq-xrx200_gcc-14.3.0_musl.Linux-x86_64.tar.zst' sha256sums | sha256sum -c
+```
 
-Update Feeds again to include rtl_fm_streamer in menuconfig
+Check that the checksum command reports `OK` before extracting:
 
-    ./scripts/feeds update -a && ./scripts/feeds install -a
-    
-Configure the build by selecting target router and the our package at `utils/rtl_fm_streamer`
+```sh
+tar --zstd -xf openwrt-sdk-25.12.6-lantiq-xrx200_gcc-14.3.0_musl.Linux-x86_64.tar.zst
+cd openwrt-sdk-25.12.6-lantiq-xrx200_gcc-14.3.0_musl.Linux-x86_64
+```
 
-    make defconfig
-    make menuconfig
+Install the SDK feeds and add this package:
 
-Save the configuration as `.config` to exit menuconfig.
+```sh
+./scripts/feeds update -a
+./scripts/feeds install -a
+git clone https://github.com/thecosmicslug/rtl_fm_streamer_openwrt.git package/rtl_fm_streamer
+make defconfig
+make menuconfig
+```
 
-Download needed files:
+In `menuconfig`, select `Utilities` > `rtl_fm_streamer` as a module (`M`),
+then save and exit. Build the package and its dependencies:
 
-    make download
+```sh
+make package/rtl_fm_streamer/compile -j2
+```
 
-### Building rtl_fm_streamer
--------------------------------------
+The APK is written to `bin/packages/mips_24kc/base/`. For a different target,
+look under `bin/packages/<architecture>/base/`. After changing the package
+source, run `make package/rtl_fm_streamer/clean` before rebuilding. For verbose
+output when troubleshooting, add `V=s` to the compile command.
 
-Build the packages, log output to `build.log`: (Grab a coffee, this will take a while!)
+### Install on OpenWrt 25.12
 
-    make V=s 2>&1 | tee build.log | grep -i -E "^make.*(error|[12345]...Entering dir)"
+Copy the resulting APK to `/tmp` on the router. For example, from the SDK
+directory, replace `ROUTER_IP` and the filename with your own:
 
+```sh
+scp bin/packages/mips_24kc/base/rtl_fm_streamer-2.0.2-r6.apk root@ROUTER_IP:/tmp/
+```
 
-The package will be located in:
+Then on the router:
 
-    bin/packages/<TARGET-ARCH>/packages/
+```sh
+apk update
+apk add --allow-untrusted /tmp/rtl_fm_streamer-2.0.2-r6.apk
+```
+
+Only use `--allow-untrusted` for a package you built or otherwise trust. It is
+needed if the router does not trust the SDK's package signing key. An existing
+installation can be upgraded without uninstalling it first.
+
+### Build from the full OpenWrt source
+
+To build firmware as well as the package, use the same release as the router
+and select the appropriate target and device in `menuconfig`:
+
+```sh
+git clone --branch v25.12.6 --depth 1 https://git.openwrt.org/openwrt/openwrt.git openwrt-25.12.6
+cd openwrt-25.12.6
+./scripts/feeds update -a
+./scripts/feeds install -a
+git clone https://github.com/thecosmicslug/rtl_fm_streamer_openwrt.git package/rtl_fm_streamer
+make menuconfig
+make -j2
+```
+
+Select `Utilities` > `rtl_fm_streamer` as `M` for a separate package or `Y` to
+include it in the firmware. Packages are written under
+`bin/packages/<architecture>/base/`. A full firmware build takes substantially
+longer than using the SDK.
