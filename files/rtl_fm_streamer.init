@@ -5,7 +5,7 @@ STOP=10
 USE_PROCD=1
 
 start_service() {
-	local enabled sample_rate sample_rate_valid
+	local enabled sample_rate sample_rate_valid port port_valid
 
 	config_load rtl_fm_streamer || return 1
 	config_get_bool enabled main enabled 0
@@ -21,8 +21,18 @@ start_service() {
 		return 1
 	fi
 
+	config_get port main port 2346
+	case "$port" in
+		*[!0-9]* | ??????* | '') port_valid=0 ;;
+		*) port_valid=1 ;;
+	esac
+	if [ "$port_valid" = 0 ] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+		echo "rtl_fm_streamer: port must be an integer from 1 to 65535" >&2
+		return 1
+	fi
+
 	procd_open_instance
-	procd_set_param command /usr/bin/rtl_fm_streamer -s "$sample_rate"
+	procd_set_param command /usr/bin/rtl_fm_streamer -s "$sample_rate" -P "$port"
 	procd_set_param respawn
 	procd_set_param stdout 1
 	procd_set_param stderr 1

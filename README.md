@@ -136,8 +136,9 @@ installation can be upgraded without uninstalling it first.
 ### Managing the service
 
 A fresh install creates `/etc/config/rtl_fm_streamer` with `enabled` set to
-`0` and `sample_rate` set to `192000`. The init script is enabled
-automatically, but the service stays inactive until enabled in UCI:
+`0`, `sample_rate` set to `192000`, and HTTP `port` set to `2346`. The init
+script is enabled automatically, but the service stays inactive until enabled
+in UCI:
 
 ```sh
 uci set rtl_fm_streamer.main.enabled='1'
@@ -158,6 +159,20 @@ uci commit rtl_fm_streamer
 This is not the WAV output rate, which remains 48 kHz by default. The
 configuration file is preserved across package upgrades, so existing sample
 rates are not changed. Running the program directly still defaults to 240 kHz.
+
+Set the HTTP listening port (the `-P` option) in the same configuration file.
+It defaults to `2346`, including on upgrades with an existing configuration;
+valid values are integers from `1` to `65535`. For example:
+
+```sh
+uci set rtl_fm_streamer.main.port='12345'
+uci commit rtl_fm_streamer
+/etc/init.d/rtl_fm_streamer restart
+```
+
+Use the configured port in the player URL. This does not change the separate
+JSON-RPC port.
+
 Use `/etc/init.d/rtl_fm_streamer stop`, `start`, `restart`, or `status` to manage
 the service. To disable it, set `rtl_fm_streamer.main.enabled` to `0`, commit
 the configuration and stop the service. Use `logread -e rtl_fm_streamer` to
