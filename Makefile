@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rtl_fm_streamer
 PKG_VERSION:=2.0.2
-PKG_RELEASE:=12
+PKG_RELEASE:=15
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 PKG_MAINTAINER:=TheCosmicSlug <thecosmicslug@gmail.com>
 PKG_LICENSE:=GPL-2.0-or-later
@@ -48,9 +48,24 @@ define Build/Prepare
 	$(Build/Patch)
 endef
 
+define Package/rtl_fm_streamer/conffiles
+/etc/config/rtl_fm_streamer
+endef
+
+define Package/rtl_fm_streamer/postinst
+#!/bin/sh
+if [ -z "$${IPKG_INSTROOT}" ] && [ "$${PKG_UPGRADE}" = 1 ]; then
+	/etc/init.d/rtl_fm_streamer enable
+fi
+endef
+
 define Package/rtl_fm_streamer/install
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(CP) $(PKG_INSTALL_DIR)/usr/bin/rtl_* $(1)/usr/bin/
+	$(INSTALL_DIR) $(1)/etc/init.d
+	$(INSTALL_BIN) files/rtl_fm_streamer.init $(1)/etc/init.d/rtl_fm_streamer
+	$(INSTALL_DIR) $(1)/etc/config
+	$(INSTALL_CONF) files/rtl_fm_streamer.config $(1)/etc/config/rtl_fm_streamer
 endef
 
 

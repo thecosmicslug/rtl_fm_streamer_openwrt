@@ -1,0 +1,34 @@
+#!/bin/sh /etc/rc.common
+
+START=90
+STOP=10
+USE_PROCD=1
+
+start_service() {
+	local enabled sample_rate sample_rate_valid
+
+	config_load rtl_fm_streamer || return 1
+	config_get_bool enabled main enabled 0
+	[ "$enabled" = 1 ] || return 0
+
+	config_get sample_rate main sample_rate 192000
+	case "$sample_rate" in
+		*[!0-9]* | ???????* | '') sample_rate_valid=0 ;;
+		*) sample_rate_valid=1 ;;
+	esac
+	if [ "$sample_rate_valid" = 0 ] || [ "$sample_rate" -lt 120000 ] || [ "$sample_rate" -gt 300000 ]; then
+		echo "rtl_fm_streamer: sample_rate must be an integer from 120000 to 300000 Hz" >&2
+		return 1
+	fi
+
+	procd_open_instance
+	procd_set_param command /usr/bin/rtl_fm_streamer -s "$sample_rate"
+	procd_set_param respawn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger rtl_fm_streamer
+}

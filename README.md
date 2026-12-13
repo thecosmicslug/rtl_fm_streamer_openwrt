@@ -119,19 +119,49 @@ Copy the resulting APK to `/tmp` on the router. For example, from the SDK
 directory, replace `ROUTER_IP` and the filename with your own:
 
 ```sh
-scp bin/packages/mips_24kc/base/rtl_fm_streamer-2.0.2-r12.apk root@ROUTER_IP:/tmp/
+scp bin/packages/mips_24kc/base/rtl_fm_streamer-2.0.2-r15.apk root@ROUTER_IP:/tmp/
 ```
 
 Then on the router:
 
 ```sh
 apk update
-apk add --allow-untrusted /tmp/rtl_fm_streamer-2.0.2-r12.apk
+apk add --allow-untrusted /tmp/rtl_fm_streamer-2.0.2-r15.apk
 ```
 
 Only use `--allow-untrusted` for a package you built or otherwise trust. It is
 needed if the router does not trust the SDK's package signing key. An existing
 installation can be upgraded without uninstalling it first.
+
+### Managing the service
+
+A fresh install creates `/etc/config/rtl_fm_streamer` with `enabled` set to
+`0` and `sample_rate` set to `192000`. The init script is enabled
+automatically, but the service stays inactive until enabled in UCI:
+
+```sh
+uci set rtl_fm_streamer.main.enabled='1'
+uci commit rtl_fm_streamer
+/etc/init.d/rtl_fm_streamer start
+```
+
+Set the demodulator sample rate in Hz (the `-s` option) in
+`/etc/config/rtl_fm_streamer`. It defaults to `192000`; valid values are
+integers from `120000` to `300000`. For example:
+
+```sh
+uci set rtl_fm_streamer.main.sample_rate='240000'
+uci commit rtl_fm_streamer
+/etc/init.d/rtl_fm_streamer restart
+```
+
+This is not the WAV output rate, which remains 48 kHz by default. The
+configuration file is preserved across package upgrades, so existing sample
+rates are not changed. Running the program directly still defaults to 240 kHz.
+Use `/etc/init.d/rtl_fm_streamer stop`, `start`, `restart`, or `status` to manage
+the service. To disable it, set `rtl_fm_streamer.main.enabled` to `0`, commit
+the configuration and stop the service. Use `logread -e rtl_fm_streamer` to
+inspect service output.
 
 ### Build from the full OpenWrt source
 
