@@ -46,7 +46,6 @@ if(CMAKE_COMPILER_IS_GNUCC AND NOT WIN32)
     add_compile_options(-Wdeclaration-after-statement)
     #http://gcc.gnu.org/wiki/Visibility
     add_compile_options(-fvisibility=hidden)
-    add_compile_options(-w)
 endif()
 
 ########################################################################

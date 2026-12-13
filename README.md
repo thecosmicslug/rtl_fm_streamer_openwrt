@@ -17,6 +17,9 @@ This code was taken from https://github.com/AlbrechtL/rtl_fm_streamer and adapte
 
 For example, to listen in mono on 96.2 MHz, connect a player to
 `http://ROUTER_IP:2346/96200000/0`. Use `/1` for stereo.
+The `-f` option sets one initial frequency (100 MHz by default); if repeated,
+the last value wins. Frequency ranges and scanning are not supported. An HTTP
+request or JSON-RPC frequency change selects the frequency to stream.
 Only one client can stream at a time; a new connection replaces the previous
 one.
 The stereo decoder falls back to mono when no stereo pilot is detected.
@@ -35,6 +38,7 @@ rtl_fm_streamer -E deemp75 -u 30
 
 WAV headers reflect the selected output sample rate (`-r`) and mono/stereo
 mode. As this is a live stream, the header uses a placeholder data length.
+Audio is served over HTTP; positional output filenames are not supported.
 
 The streamer uses the system `librtlsdr` and retains the OpenWrt-specific
 decoder changes.
@@ -112,14 +116,14 @@ Copy the resulting APK to `/tmp` on the router. For example, from the SDK
 directory, replace `ROUTER_IP` and the filename with your own:
 
 ```sh
-scp bin/packages/mips_24kc/base/rtl_fm_streamer-2.0.2-r9.apk root@ROUTER_IP:/tmp/
+scp bin/packages/mips_24kc/base/rtl_fm_streamer-2.0.2-r12.apk root@ROUTER_IP:/tmp/
 ```
 
 Then on the router:
 
 ```sh
 apk update
-apk add --allow-untrusted /tmp/rtl_fm_streamer-2.0.2-r9.apk
+apk add --allow-untrusted /tmp/rtl_fm_streamer-2.0.2-r12.apk
 ```
 
 Only use `--allow-untrusted` for a package you built or otherwise trust. It is

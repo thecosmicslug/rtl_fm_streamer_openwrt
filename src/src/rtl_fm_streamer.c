@@ -216,8 +216,6 @@ struct output_state
 {
 	int exit_flag;
 	pthread_t thread;
-	FILE *file;
-	char *filename;
 	int rate;
 	int16_t *result;
 	int result_len;
@@ -279,7 +277,7 @@ void usage(void)
 	stderr, "rtl_fm_streamer, a streaming FM demodulator for RTL2832 based DVB-T receivers\n\n"
 			"Use:\trtl_fm_streamer [-options]\n"
 			"\t[-d device_index (default: 0)]\n"
-			"\t[-f frequency_to_tune_to (Hz)]\n"
+			"\t[-f initial_frequency (Hz; default: 100M)]\n"
 			"\t[-g tuner_gain (default: automatic)]\n"
 			"\t[-h print this help]\n"
 			"\t[-j JSON-RPC server listen port (default: 2345)]\n"
@@ -1115,6 +1113,7 @@ static void stop_dongle_read(void)
 	pthread_mutex_lock(&dongle_thread_mutex);
 	if (isReading)
 	{
+		int error;
 		do
 		{
 			rtlsdr_cancel_async(dongle.dev);
@@ -1124,7 +1123,7 @@ static void stop_dongle_read(void)
 			if (!finished)
 				usleep(1000);
 		} while (!finished);
-		int error = pthread_join(dongle.thread, NULL);
+		error = pthread_join(dongle.thread, NULL);
 		if (error)
 			fprintf(stderr, "Failed to join dongle reader: %s\n", strerror(error));
 		isReading = false;
@@ -1746,7 +1745,7 @@ int main(int argc, char **argv)
 	isStartStream = false;
 	isReading = false;
 
-	while((opt = getopt(argc, argv, "d:f:g:s:b:l:o:t:r:p:u:E:F:hP:j:vXY")) != -1)
+	while((opt = getopt(argc, argv, "d:f:g:s:l:o:t:r:p:u:E:F:hP:j:vXY")) != -1)
 	{
 		switch (opt)
 		{
@@ -1755,19 +1754,12 @@ int main(int argc, char **argv)
 			dev_given = 1;
 			break;
 		case 'f':
-			if (controller.freq_len >= FREQUENCIES_LIMIT)
+			if (!*optarg || strchr(optarg, ':'))
 			{
-				break;
+				fprintf(stderr, "Specify a single frequency with -f; ranges are not supported.\n");
+				return 1;
 			}
-			if (strchr(optarg, ':'))
-			{
-				frequency_range(&controller, optarg);
-			}
-			else
-			{
-				controller.freqs[controller.freq_len] = (uint32_t) atofs(optarg);
-				controller.freq_len++;
-			}
+			controller.freqs[0] = (uint32_t) atofs(optarg);
 			break;
 		case 'g':
 			dongle.gain = (int) (atof(optarg) * 10);
@@ -1889,6 +1881,12 @@ int main(int argc, char **argv)
 		}
 	}
 
+	if (optind < argc)
+	{
+		fprintf(stderr, "Unexpected argument: %s\n", argv[optind]);
+		return 1;
+	}
+
 	// Setup TCP connection
 	TCPSetup(&connection);
 
@@ -1905,15 +1903,6 @@ int main(int argc, char **argv)
 	if (controller.freq_len > 1)
 	{
 		demod.terminate_on_squelch = 0;
-	}
-
-	if (argc <= optind)
-	{
-		output.filename = "-";
-	}
-	else
-	{
-		output.filename = argv[optind];
 	}
 
 	ACTUAL_BUF_LENGTH = lcm_post[demod.post_downsample] * DEFAULT_BUF_LENGTH;
@@ -1965,23 +1954,6 @@ int main(int argc, char **argv)
 	}
 
 	verbose_ppm_set(dongle.dev, dongle.ppm_error);
-
-	if (strcmp(output.filename, "-") == 0)
-	{ /* Write samples to stdout */
-		output.file = stdout;
-#ifdef _WIN32
-		_setmode(_fileno(output.file), _O_BINARY);
-#endif
-	}
-	else
-	{
-		output.file = fopen(output.filename, "wb");
-		if (!output.file)
-		{
-			fprintf(stderr, "Failed to open %s\n", output.filename);
-			exit(1);
-		}
-	}
 
 	// Init FM float demodulator
 	init_u8_f32_table();
@@ -2040,11 +2012,6 @@ int main(int argc, char **argv)
 	demod_cleanup(&demod);
 	output_cleanup(&output);
 	controller_cleanup(&controller);
-
-	if (output.file != stdout)
-	{
-		fclose(output.file);
-	}
 
 	rtlsdr_close(dongle.dev);
 	return r >= 0 ? r : -r;
