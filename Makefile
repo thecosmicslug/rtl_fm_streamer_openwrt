@@ -7,7 +7,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=rtl_fm_streamer
 PKG_VERSION:=2.0.2
-PKG_RELEASE:=7
+PKG_RELEASE:=8
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
 PKG_MAINTAINER:=TheCosmicSlug <thecosmicslug@gmail.com>
 PKG_LICENSE:=GPL-2.0-or-later
@@ -46,11 +46,6 @@ define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
 	cp -r $(SOURCE_DIR)/* $(PKG_BUILD_DIR)
 	$(Build/Patch)
-endef
-
-define Build/InstallDev
-	$(INSTALL_DIR) $(1)/usr/include
-	$(CP) $(PKG_INSTALL_DIR)/usr/include/*.h $(1)/usr/include/
 endef
 
 define Package/rtl_fm_streamer/install

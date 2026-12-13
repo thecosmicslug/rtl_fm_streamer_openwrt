@@ -34,9 +34,17 @@ rtl_fm_streamer -E deemp75 -u 30
 WAV headers reflect the selected output sample rate (`-r`) and mono/stereo
 mode. As this is a live stream, the header uses a placeholder data length.
 
-The source tree retains a bundled RTL-SDR library and OpenWrt-specific decoder
-changes. The OpenWrt package installs only the streamer executable, which
-uses the router's system `librtlsdr` at runtime.
+The streamer uses the system `librtlsdr` and retains the OpenWrt-specific
+decoder changes.
+
+For native builds, install CMake, pkg-config, and the RTL-SDR, libusb and
+libev development packages (on Ubuntu: `librtlsdr-dev`,
+`libusb-1.0-0-dev` and `libev-dev`). Then run:
+
+```sh
+cmake -S src -B build
+cmake --build build
+```
 
 ## Building for OpenWrt
 
@@ -102,14 +110,14 @@ Copy the resulting APK to `/tmp` on the router. For example, from the SDK
 directory, replace `ROUTER_IP` and the filename with your own:
 
 ```sh
-scp bin/packages/mips_24kc/base/rtl_fm_streamer-2.0.2-r7.apk root@ROUTER_IP:/tmp/
+scp bin/packages/mips_24kc/base/rtl_fm_streamer-2.0.2-r8.apk root@ROUTER_IP:/tmp/
 ```
 
 Then on the router:
 
 ```sh
 apk update
-apk add --allow-untrusted /tmp/rtl_fm_streamer-2.0.2-r7.apk
+apk add --allow-untrusted /tmp/rtl_fm_streamer-2.0.2-r8.apk
 ```
 
 Only use `--allow-untrusted` for a package you built or otherwise trust. It is
